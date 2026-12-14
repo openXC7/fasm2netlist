@@ -935,6 +935,16 @@ int main(int argc, char **argv)
         std::cerr << "  placement: labelled " << named << " of " << rm.mapped << " registers\n";
     }
 
+    // The inverter parameters an extracted OLOGIC cell carries: each data pin whose IS_Dn_INVERTED is set, each tristate
+    // pin whose ZINV_Tn is clear.
+    auto inv_params = [](const IoLogicConfig &io, std::initializer_list<const char *> d, std::initializer_list<const char *> t) {
+        std::string ps;
+        for (const char *p : d)
+            if (io.d_inv.count(p)) ps += std::string(ps.empty() ? "" : ", ") + ".IS_" + p + "_INVERTED(1'b1)";
+        for (const char *p : t)
+            if (!io.t_zinv.count(p)) ps += std::string(ps.empty() ? "" : ", ") + ".IS_" + p + "_INVERTED(1'b1)";
+        return ps.empty() ? std::string() : "#(" + ps + ") ";
+    };
     // ---- I/O logic: the bypass between the fabric and a pad ---------------
     // A pad has an OLOGIC or ILOGIC site in the way, and a design that wants a
     // plain wire needs it to pass straight through.  Configuring nothing IS
@@ -1034,7 +1044,7 @@ int main(int argc, char **argv)
                         ds.site = tag + "_Y" + idx;
                         ds.prim = in ? "IDDR" : "ODDR";
                         ds.iname = tkv.first + "_" + ds.site;
-                        if (!in && cfg->second.d1_inverted) ds.params = "#(.IS_D1_INVERTED(1'b1)) ";
+                        if (!in) ds.params = inv_params(cfg->second, {"D1", "D2"}, {});
                         for (auto pp = in ? iddr_ports : oddr_ports; (*pp)[0]; pp++) {
                             const char *port = (*pp)[0];
                             std::string sitepin = (*pp)[1];
@@ -1084,6 +1094,14 @@ int main(int argc, char **argv)
                             // Two cells in one site need two names, and the
                             // suffix is the bel the placement already names.
                             ts.iname = tkv.first + "_" + ts.site + "_TFF";
+                            // its D1/D2 arrive on the site's T1/T2, through their inverters
+                            {
+                                std::string ps;
+                                for (const char *t : {"T1", "T2"})
+                                    if (!cfg->second.t_zinv.count(t))
+                                        ps += std::string(ps.empty() ? "" : ", ") + ".IS_D" + (t[1]) + "_INVERTED(1'b1)";
+                                if (!ps.empty()) ts.params = "#(" + ps + ") ";
+                            }
                             for (auto pp = tddr_ports; (*pp)[0]; pp++) {
                                 auto q = pins.find((*pp)[1]);
                                 if (q == pins.end()) continue;
@@ -1131,7 +1149,7 @@ int main(int argc, char **argv)
                         ds.site = tag + "_Y" + idx;
                         ds.prim = in ? "ISERDESE2" : "OSERDESE2";
                         ds.iname = tkv.first + "_" + ds.site;
-                        if (!in && cfg->second.d1_inverted) ds.params = "#(.IS_D1_INVERTED(1'b1)) ";
+                        if (!in) ds.params = inv_params(cfg->second, {"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"}, {"T1", "T2", "T3", "T4"});
                         for (auto pp = in ? iser_ports : oser_ports; (*pp)[0]; pp++) {
                             const char *port = (*pp)[0];
                             std::string sitepin = (*pp)[1];

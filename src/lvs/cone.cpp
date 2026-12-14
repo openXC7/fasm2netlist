@@ -780,6 +780,89 @@ void Cones::collect_mem_ports()
             continue;
         }
 
+        // The I/O site's DDR registers and SERDES.  Their outputs are cut (OPAQUE_OUT), and until now that was all: the inputs
+        // were never compared, so an ODDR fed the wrong net, or a SERDES with two data bits swapped, passed.  They are cut at
+        // their boundary as a block RAM is: the outputs pair through the placement (regmap's DDR correspondence), and every
+        // input but a clock is an obligation, taken as the site sees it -- after IS_<pin>_INVERTED, which the synthesis
+        // writes as a parameter and the extraction as the same parameter from the site's inverter bits.  What is NOT
+        // compared is still the configuration (edge mode, INIT, SRVAL, SRTYPE), the clocks, and the phase.
+        if (inst.type == "ODDR" || inst.type == "IDDR" || inst.type == "OSERDESE2" || inst.type == "ISERDESE2") {
+            MemPort mp;
+            mp.where = inst.name;
+            auto inverted = [&](const std::string &pin) {
+                return param_str(inst, "IS_" + pin + "_INVERTED", "1'b0").back() == '1';
+            };
+            // A pin the synthesis does not connect is one it has no opinion about.  The extraction's missing pin is one
+            // the routing leaves alone; it is compared as low, and a synthesis that wants it high says so.
+            auto add = [&](const std::string &what, const std::string &pin, bool unused) {
+                const Pin *p = inst.find_pin(pin);
+                MemPort::Group g;
+                g.what = what;
+                const Lit v = p ? eval_bit(p->conn, 0, 0) : LIT_FALSE;
+                g.bits.push_back(inverted(pin) ? negate(v) : v);
+                g.dontcare.push_back(unused || (p && bit_is_dontcare(p->conn, 0)) || (!p && synthesis_side_));
+                mp.boundary.push_back(std::move(g));
+            };
+            // A register's set and reset both arrive on the site's one SR pin, which the extraction calls R; which of
+            // the two it does is SRVAL, configuration.  The synthesis's group is whichever of R and S it uses.
+            auto add_sr = [&](const char *r_pin, const char *s_pin) {
+                const Pin *r = inst.find_pin(r_pin);
+                const Pin *s = s_pin ? inst.find_pin(s_pin) : nullptr;
+                const Lit rv = r ? eval_bit(r->conn, 0, 0) : LIT_FALSE, sv = s ? eval_bit(s->conn, 0, 0) : LIT_FALSE;
+                MemPort::Group g;
+                g.what = "SR";
+                g.bits.push_back(net_.mk_or(rv, sv));
+                const bool r_dc = !r || bit_is_dontcare(r->conn, 0), s_dc = !s || bit_is_dontcare(s->conn, 0);
+                g.dontcare.push_back(synthesis_side_ && r_dc && s_dc);
+                mp.boundary.push_back(std::move(g));
+            };
+            auto num = [&](const char *p, uint64_t dflt) {
+                auto v = inst.param(p);
+                return v ? parse_init(*v) : dflt;
+            };
+            std::vector<const char *> outs;
+            if (inst.type == "ODDR") {
+                add("D1", "D1", false);
+                add("D2", "D2", false);
+                add("CE", "CE", false);
+                add_sr("R", "S");
+                outs = {"Q"};
+            } else if (inst.type == "IDDR") {
+                add("D", "D", false);
+                add("CE", "CE", false);
+                add_sr("R", "S");
+                outs = {"Q1", "Q2"};
+            } else if (inst.type == "OSERDESE2") {
+                // Only the first DATA_WIDTH data inputs are serialised (all eight from 6 up in DDR, as the primitive
+                // documents, but never more than the width), and the tristate inputs only when TQ goes anywhere.  The
+                // synthesis's parameters decide; the extraction writes none, and the synthesis's don't-cares win.
+                const int width = synthesis_side_ ? int(num("DATA_WIDTH", 4)) : 8;
+                const int twidth = synthesis_side_ ? int(num("TRISTATE_WIDTH", 4)) : 4;
+                const Pin *tq = inst.find_pin("TQ");
+                const bool tq_unused = synthesis_side_ && (!tq || bit_is_dontcare(tq->conn, 0));
+                for (int i = 1; i <= 8; i++) add("D" + std::to_string(i), "D" + std::to_string(i), i > width);
+                for (int i = 1; i <= 4; i++) add("T" + std::to_string(i), "T" + std::to_string(i), tq_unused || i > twidth);
+                add("OCE", "OCE", false);
+                add("TCE", "TCE", tq_unused);
+                add_sr("RST", nullptr);
+                outs = {"OQ", "TQ"};
+            } else {
+                // The data input is DDLY when IOBDELAY sends the delayed input to the registers; the extraction names
+                // the site pin it found routed D either way.
+                const std::string iob = param_str(inst, "IOBDELAY", "NONE");
+                const bool delayed = synthesis_side_ && (iob == "IFD" || iob == "BOTH");
+                add("D", delayed ? "DDLY" : "D", false);
+                add("CE1", "CE1", false);
+                add("CE2", "CE2", synthesis_side_ && num("NUM_CE", 2) == 1);
+                add("BITSLIP", "BITSLIP", false);
+                add_sr("RST", nullptr);
+                outs = {"O", "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8"};
+            }
+            for (const char *o : outs) mp.out_sym.push_back(mem_cut_name(inst.name, o, 0));
+            mem_ports_.push_back(std::move(mp));
+            continue;
+        }
+
         if (inst.type == "SRL16E" || inst.type == "SRLC16E" || inst.type == "SRLC32E") {
             // Cut at its output: the boundary is the address it reads, the data it takes and the enable that shifts it, and the
             // initial contents are compared directly.  The clock is assumed common, as for a block RAM.

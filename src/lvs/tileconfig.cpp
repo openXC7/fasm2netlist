@@ -163,19 +163,23 @@ DesignConfig read_fasm(const std::string &path)
             // model states, and it does not state the tristate -- so a pad whose
             // output enable is inverted passes here.  That is the same gap
             // DATA_RATE_TQ.BUF above already leaves, named rather than widened.
+            // Recorded all the same, for the registers that sit on the T path: the tristate ODDR and an OSERDESE2's T1..T4
+            // inputs are compared at their boundary, after this inverter.
             else if (rest == "ZINV_T1" || rest == "ZINV_T2" ||
-                     rest == "ZINV_T3" || rest == "ZINV_T4") {}
+                     rest == "ZINV_T3" || rest == "ZINV_T4") io.t_zinv.insert(rest.substr(5, 2));
             // The tristate path can hold a REGISTER, though, and that is not a
             // gap that can be left: the synthesis spends a whole ODDR cell on
             // it, bound to the site's TFF bel beside the OUTFF the data path
             // uses.  Extract only the data register and the two sides disagree
             // by one cell per bidirectional pad -- six of them on an SD bus.
             else if (rest == "ODDR_TDDR.IN_USE") io.tddr_in_use = true;
-            // D1 has an inverter in the site (prjxray's 036-iob18-ologic; set when inverted, unlike the ZINV_ tags).  nextpnr
-            // uses it for a constant: an ODDR whose D1 is 0 gets D1 tied high and inverted.  That changes WHAT the site
-            // registers, so it is carried onto the extracted cell as IS_D1_INVERTED, the synthesis's own spelling; on a
-            // plain pass-through it makes the site more than a wire (is_bypass).
-            else if (rest == "IS_D1_INVERTED") io.d1_inverted = true;
+            // D1..D8 each have an inverter in the site (prjxray's 036-iob18-ologic; set when inverted, unlike the ZINV_ tags).
+            // nextpnr uses D1's for a constant: an ODDR whose D1 is 0 gets D1 tied high and inverted.  That changes WHAT the
+            // site registers, so it is carried onto the extracted cell as IS_Dn_INVERTED, the synthesis's own spelling, and the
+            // boundary compares the pin as the site sees it; on a plain pass-through it makes the site more than a wire.
+            else if (rest.size() == 14 && rest.rfind("IS_D", 0) == 0 && rest.compare(5, 9, "_INVERTED") == 0 &&
+                     rest[4] >= '1' && rest[4] <= '8')
+                io.d_inv.insert(rest.substr(3, 2));
 
             // ---- DDR registers in the I/O site -----------------------------
             // These say the site holds a register rather than a wire.  Recorded

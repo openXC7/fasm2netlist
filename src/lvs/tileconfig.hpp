@@ -129,7 +129,11 @@ struct IoLogicConfig
     bool is_oddr = false;                // OLOGIC: OSERDES.DATA_RATE_OQ.DDR
     bool serdes_wide = false;            // ...but a SERDES, not a plain DDR
     bool tddr_in_use = false;            // OLOGIC: ODDR_TDDR.IN_USE, the T register
-    bool d1_inverted = false;            // OLOGIC: IS_D1_INVERTED, the inverter on D1 (the only data pin that has one)
+    // The site's input inverters, which the extracted ODDR/OSERDESE2 carries as IS_<pin>_INVERTED.  D1..D8 are set when
+    // inverted (IS_Dn_INVERTED); T1..T4 the other way round, ZINV_Tn set when NOT inverted -- and the tristate ODDR takes its
+    // D1/D2 on T1/T2, so those are its inverters too.
+    std::set<std::string> d_inv;         // "D1".."D8" whose IS_Dn_INVERTED is set
+    std::set<std::string> t_zinv;        // "T1".."T4" whose ZINV_Tn is set
 
     std::vector<std::string> unhandled;  // anything implying more than a wire
 
@@ -150,7 +154,7 @@ struct IoLogicConfig
         // A DDR site is not a bypass and never claims to be; it is emitted as
         // the primitive instead of being dropped.
         if (is_iddr || is_oddr) return false;
-        return is_output ? (oq_used && omux == "D1" && !d1_inverted) : !d_inverted;
+        return is_output ? (oq_used && omux == "D1" && !d_inv.count("D1")) : !d_inverted;
     }
 };
 
