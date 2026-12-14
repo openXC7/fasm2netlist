@@ -116,6 +116,138 @@ struct TileInfo
     std::vector<std::pair<std::string, std::string>> sites; // (site name, site type) in x order
 };
 
+// A DDR register's or SERDES's configuration, read back from its site's bits into the parameters the synthesis gives
+// the same primitive, so the comparison can hold one against the other row by row.  Every row is written, default or
+// not; the synthesis side fills in the library's defaults for what it leaves out (cone.cpp, ddr_rows).
+//
+// The meanings are prjxray's (segbits_[lr]ioi*.db, its 035/036 fuzzers): Z-prefixed bits are set for the zero or the
+// not-inverted sense, so ZINIT_OQ set is INIT=0 and ZINV_CLK set is a clock that is not inverted.  Two need more:
+//  - OLOGIC's ODDR.DDR_CLK_EDGE.SAME_EDGE is stored relative to the inverted clock: Vivado flips it when IS_C_INVERTED
+//    is set (measured on 2026.1), so the edge the register captures on is the bit XOR the clock inverter.
+//  - ILOGIC's DDR_CLK_EDGE is three-valued in two bits; SAME_EDGE_PIPELINED is the state with neither set.
+// The SR pin is one pin either way: ZSRVAL_* set makes it a reset (the synthesis's R), clear a set (its S).
+std::vector<std::pair<std::string, std::string>> ddr_config(const lvs::IoLogicConfig &io, const std::string &prim, bool tff)
+{
+    std::vector<std::pair<std::string, std::string>> r;
+    auto has = [&](const std::string &f) { return io.feats.count(f) > 0; };
+    auto bit = [](bool b) { return std::string(b ? "1'b1" : "1'b0"); };
+    auto str = [](const std::string &s) { return "\"" + s + "\""; };
+    // the width a mode tag ends in: ...DDR.W8 -> 8
+    auto width_of = [&](const std::string &prefix) -> std::string {
+        for (const auto &f : io.feats)
+            if (f.rfind(prefix, 0) == 0) {
+                auto w = f.rfind(".W");
+                if (w != std::string::npos && f.find('_', w) == std::string::npos) return f.substr(w + 2);
+            }
+        return "0";
+    };
+    if (prim == "ODDR") {
+        const bool clk_inv = !has("ZINV_CLK");
+        r.emplace_back("IS_C_INVERTED", bit(clk_inv));
+        r.emplace_back("DDR_CLK_EDGE", str(has("ODDR.DDR_CLK_EDGE.SAME_EDGE") != clk_inv ? "SAME_EDGE" : "OPPOSITE_EDGE"));
+        r.emplace_back("INIT", bit(!has(tff ? "ZINIT_TQ" : "ZINIT_OQ")));
+        r.emplace_back("SRTYPE", str(has(tff ? "OSERDES.TSRTYPE.SYNC" : "OSERDES.SRTYPE.SYNC") ? "SYNC" : "ASYNC"));
+        r.emplace_back("LVS_SR", str(has(tff ? "ZSRVAL_TQ" : "ZSRVAL_OQ") ? "RESET" : "SET"));
+    } else if (prim == "IDDR") {
+        r.emplace_back("IS_C_INVERTED", bit(!has("IFF.ZINV_C")));
+        r.emplace_back("DDR_CLK_EDGE", str(has("IFF.DDR_CLK_EDGE.OPPOSITE_EDGE") ? "OPPOSITE_EDGE"
+                                           : has("IFF.DDR_CLK_EDGE.SAME_EDGE")   ? "SAME_EDGE"
+                                                                                 : "SAME_EDGE_PIPELINED"));
+        r.emplace_back("INIT_Q1", bit(!has("IFF.ZINIT_Q1")));
+        r.emplace_back("INIT_Q2", bit(!has("IFF.ZINIT_Q2")));
+        r.emplace_back("SRTYPE", str(has("IFF.SRTYPE.SYNC") ? "SYNC" : "ASYNC"));
+        r.emplace_back("LVS_SR", str(has("IFF.ZSRVAL_Q1") ? "RESET" : "SET"));
+    } else if (prim == "OSERDESE2") {
+        const std::string rate = has("OSERDES.DATA_RATE_OQ.DDR") ? "DDR" : has("OSERDES.DATA_RATE_OQ.SDR") ? "SDR" : "BUF";
+        r.emplace_back("DATA_RATE_OQ", str(rate));
+        r.emplace_back("DATA_RATE_TQ", str(has("OSERDES.DATA_RATE_TQ.DDR") ? "DDR" : has("OSERDES.DATA_RATE_TQ.SDR") ? "SDR" : "BUF"));
+        r.emplace_back("DATA_WIDTH", width_of("OSERDES.DATA_WIDTH." + rate + "."));
+        r.emplace_back("TRISTATE_WIDTH", has("OSERDES.TRISTATE_WIDTH.W4") ? "4" : "1");
+        r.emplace_back("INIT_OQ", bit(!has("ZINIT_OQ")));
+        r.emplace_back("INIT_TQ", bit(!has("ZINIT_TQ")));
+        r.emplace_back("SRVAL_OQ", bit(!has("ZSRVAL_OQ")));
+        r.emplace_back("SRVAL_TQ", bit(!has("ZSRVAL_TQ")));
+        r.emplace_back("SERDES_MODE", str(has("OSERDES.SERDES_MODE.SLAVE") ? "SLAVE" : "MASTER"));
+        r.emplace_back("IS_CLK_INVERTED", bit(!has("ZINV_CLK")));
+        r.emplace_back("IS_CLKDIV_INVERTED", bit(has("IS_CLKDIV_INVERTED")));
+    } else if (prim == "ISERDESE2") {
+        // The interface mode, rate and width are one tag: ISERDES.NETWORKING.DDR.W8.
+        std::string mode = "NETWORKING", rate = "DDR", width = "0";
+        for (const auto &f : io.feats) {
+            if (f.rfind("ISERDES.", 0) != 0) continue;
+            auto w = f.rfind(".W");
+            if (w == std::string::npos) continue;
+            std::string body = f.substr(8, w - 8);    // NETWORKING.DDR
+            auto dot = body.rfind('.');
+            if (dot == std::string::npos) continue;
+            mode = body.substr(0, dot);
+            rate = body.substr(dot + 1);
+            width = f.substr(w + 2);
+        }
+        r.emplace_back("INTERFACE_TYPE", str(mode));
+        r.emplace_back("DATA_RATE", str(rate));
+        r.emplace_back("DATA_WIDTH", width);
+        r.emplace_back("SERDES_MODE", str(has("ISERDES.MODE.SLAVE") ? "SLAVE" : "MASTER"));
+        r.emplace_back("NUM_CE", has("ISERDES.NUM_CE.N2") ? "2" : "1");
+        for (int i = 1; i <= 4; i++) {
+            r.emplace_back("INIT_Q" + std::to_string(i), bit(!has("IFF.ZINIT_Q" + std::to_string(i))));
+            r.emplace_back("SRVAL_Q" + std::to_string(i), bit(!has("IFF.ZSRVAL_Q" + std::to_string(i))));
+        }
+        r.emplace_back("IS_CLK_INVERTED", bit(!has("IFF.ZINV_C")));
+        r.emplace_back("IS_OCLK_INVERTED", bit(has("IFF.INV_OCLK")));
+        r.emplace_back("OFB_USED", str(has("ISERDES.OFB_USED") ? "TRUE" : "FALSE"));
+        r.emplace_back("DYN_CLK_INV_EN", str(has("ISERDES.DYN_CLK_INV_EN") ? "TRUE" : "FALSE"));
+        r.emplace_back("DYN_CLKDIV_INV_EN", str(has("ISERDES.DYN_CLKDIV_INV_EN") ? "TRUE" : "FALSE"));
+        // IOBDELAY is the two input muxes together: IFFDELMUXE3 for the registers, IDELMUXE3 for O.
+        const bool reg = io.iff_delayed, comb = io.delayed_input;
+        r.emplace_back("IOBDELAY", str(reg && comb ? "BOTH" : reg ? "IFD" : comb ? "IBUF" : "NONE"));
+    }
+    return r;
+}
+
+// A clock manager's counter, as XAPP888 lays its registers out and prjxray names their fields: HIGH_TIME and LOW_TIME
+// count VCO cycles, NO_COUNT bypasses the counter (divide by 1), EDGE adds the half cycle an odd divide needs for an
+// even duty cycle, and DELAY_TIME (whole VCO cycles) with PHASE_MUX (eighths of one) is the phase.  CLKOUT0 and
+// CLKFBOUT of an MMCM can divide by eighths: FRAC_EN, FRAC, and the odd bit of the integer part kept in the
+// FRACTIONAL_PHASE_MUX_F field of CLKOUT5 (for CLKOUT0) or CLKOUT6 (for CLKFBOUT), from XAPP888's mmcm_frac_count_calc:
+// HIGH_TIME + LOW_TIME is twice the even part less one for each of (8*odd + FRAC <= 9) and (<= 8).
+struct CmtCounter
+{
+    bool enabled = false;      // CLKOUTn_CLKOUT1_OUTPUT_ENABLE
+    double divide = 1.0, phase = 0.0, duty = 0.5;
+};
+template <class Field>
+CmtCounter cmt_counter(Field field, const std::string &c, bool can_frac, const std::string &frac_reg)
+{
+    CmtCounter k;
+    k.enabled = field(c + "_CLKOUT1_OUTPUT_ENABLE") != 0;
+    const int high = int(field(c + "_CLKOUT1_HIGH_TIME")), low = int(field(c + "_CLKOUT1_LOW_TIME"));
+    const bool no_count = field(c + "_CLKOUT2_NO_COUNT") != 0, edge = field(c + "_CLKOUT2_EDGE") != 0;
+    const int delay = int(field(c + "_CLKOUT2_DELAY_TIME")), pm = int(field(c + "_CLKOUT1_PHASE_MUX"));
+    if (c == "DIVCLK") {
+        const bool nc = field("DIVCLK_DIVCLK_NO_COUNT") != 0;
+        const int h = int(field("DIVCLK_DIVCLK_HIGH_TIME")), l = int(field("DIVCLK_DIVCLK_LOW_TIME"));
+        k.enabled = true;
+        k.divide = nc ? 1 : h + l;
+        return k;
+    }
+    if (can_frac && field(c + "_CLKOUT2_FRAC_EN") != 0) {
+        const int f = int(field(c + "_CLKOUT2_FRAC"));
+        const int odd = (int(field(frac_reg + "_CLKOUT2_FRACTIONAL_PHASE_MUX_F")) >> 2) & 1;
+        const int whole = odd ? high + low + 1 + (f <= 1) + (f == 0) : high + low + 2;
+        k.divide = whole + f / 8.0;
+        k.duty = 0.5;   // a fractional divide has no duty-cycle control
+    } else if (no_count) {
+        k.divide = 1;
+        k.duty = 0.5;
+    } else {
+        k.divide = high + low;
+        k.duty = k.divide > 0 ? (high + 0.5 * edge) / k.divide : 0.5;
+    }
+    k.phase = k.divide > 0 ? (delay * 8 + pm) * 45.0 / k.divide : 0.0;
+    return k;
+}
+
 } // namespace
 
 int main(int argc, char **argv)
@@ -680,7 +812,9 @@ int main(int argc, char **argv)
     // different spelling from the rest of the netlist splits the net in two.
     struct DdrSite {
         std::string tile, site, prim, iname;             // IDDR or ODDR
-        std::string params;                              // "#(...) " when the site sets one, e.g. IS_D1_INVERTED
+        std::string params;                              // the site's inverters, ".IS_D1_INVERTED(1'b1), ..." or ""
+        IoLogicConfig io;                                // the site, for its configuration and clocks
+        bool tff = false;                                // the tristate register of an OLOGIC
         std::vector<std::pair<std::string, std::string>> ports; // port, tile wire
     };
     std::vector<DdrSite> ddr_sites;
@@ -943,7 +1077,7 @@ int main(int argc, char **argv)
             if (io.d_inv.count(p)) ps += std::string(ps.empty() ? "" : ", ") + ".IS_" + p + "_INVERTED(1'b1)";
         for (const char *p : t)
             if (!io.t_zinv.count(p)) ps += std::string(ps.empty() ? "" : ", ") + ".IS_" + p + "_INVERTED(1'b1)";
-        return ps.empty() ? std::string() : "#(" + ps + ") ";
+        return ps;
     };
     // ---- I/O logic: the bypass between the fabric and a pad ---------------
     // A pad has an OLOGIC or ILOGIC site in the way, and a design that wants a
@@ -1045,11 +1179,12 @@ int main(int argc, char **argv)
                         ds.prim = in ? "IDDR" : "ODDR";
                         ds.iname = tkv.first + "_" + ds.site;
                         if (!in) ds.params = inv_params(cfg->second, {"D1", "D2"}, {});
+                        ds.io = cfg->second;
                         for (auto pp = in ? iddr_ports : oddr_ports; (*pp)[0]; pp++) {
                             const char *port = (*pp)[0];
                             std::string sitepin = (*pp)[1];
-                            // The input mux may take the delayed tap instead.
-                            if (in && sitepin == "D" && cfg->second.delayed_input)
+                            // The registers' input mux may take the delayed tap instead.
+                            if (in && sitepin == "D" && (cfg->second.iff_delayed || cfg->second.delayed_input))
                                 sitepin = "DDLY";
                             auto q = pins.find(sitepin);
                             if (q == pins.end()) continue;
@@ -1100,8 +1235,10 @@ int main(int argc, char **argv)
                                 for (const char *t : {"T1", "T2"})
                                     if (!cfg->second.t_zinv.count(t))
                                         ps += std::string(ps.empty() ? "" : ", ") + ".IS_D" + (t[1]) + "_INVERTED(1'b1)";
-                                if (!ps.empty()) ts.params = "#(" + ps + ") ";
+                                ts.params = ps;
                             }
+                            ts.io = cfg->second;
+                            ts.tff = true;
                             for (auto pp = tddr_ports; (*pp)[0]; pp++) {
                                 auto q = pins.find((*pp)[1]);
                                 if (q == pins.end()) continue;
@@ -1143,17 +1280,19 @@ int main(int argc, char **argv)
                             {"Q4", "Q4"}, {"Q5", "Q5"}, {"Q6", "Q6"}, {"Q7", "Q7"},
                             {"Q8", "Q8"}, {"D", "D"}, {"CE1", "CE1"}, {"CE2", "CE2"},
                             {"CLK", "CLK"}, {"CLKB", "CLKB"}, {"CLKDIV", "CLKDIV"},
-                            {"RST", "SR"}, {"BITSLIP", "BITSLIP"}, {nullptr, nullptr}};
+                            {"RST", "SR"}, {"BITSLIP", "BITSLIP"}, {"OCLK", "OCLK"},
+                            {"OCLKB", "OCLKB"}, {nullptr, nullptr}};
                         DdrSite ds;
                         ds.tile = tkv.first;
                         ds.site = tag + "_Y" + idx;
                         ds.prim = in ? "ISERDESE2" : "OSERDESE2";
                         ds.iname = tkv.first + "_" + ds.site;
                         if (!in) ds.params = inv_params(cfg->second, {"D1", "D2", "D3", "D4", "D5", "D6", "D7", "D8"}, {"T1", "T2", "T3", "T4"});
+                        ds.io = cfg->second;
                         for (auto pp = in ? iser_ports : oser_ports; (*pp)[0]; pp++) {
                             const char *port = (*pp)[0];
                             std::string sitepin = (*pp)[1];
-                            if (in && sitepin == "D" && cfg->second.delayed_input)
+                            if (in && sitepin == "D" && (cfg->second.iff_delayed || cfg->second.delayed_input))
                                 sitepin = "DDLY";
                             auto q = pins.find(sitepin);
                             if (q == pins.end()) continue;
@@ -2157,13 +2296,29 @@ endmodule
     // synthesis side carries the same primitive with the same port names, so
     // the cuts cancel and the cones on either side stay comparable.
     //
-    // What this does NOT check is the capture edge, the initial value or the
-    // set/reset value.  Two IDDRs with the same boundary and different
-    // DDR_CLK_EDGE pass here.  That is a real gap, and the honest one: the
-    // alternative is a negedge register in a proof that has no notion of one.
+    // The capture edge, the initial and set/reset values and the rest of the
+    // configuration are not modelled -- that would put a negedge register into
+    // a proof with no notion of one -- but they are written onto the instance
+    // as the primitive's own parameters (ddr_config), and the comparison holds
+    // them against the synthesis's row by row.
     for (const auto &d : ddr_sites) {
         std::ostringstream o;
         bool first = true;
+        // The configuration, read back out of the site's bits into the primitive's own parameters, and the BUFG each
+        // clock pin reaches (LVS_SRC_<pin>, under --routed-clock).  The comparison holds both against the synthesis.
+        std::string params = d.params;
+        auto add_param = [&](const std::string &name, const std::string &value) {
+            params += (params.empty() ? "" : ", ") + std::string(".") + name + "(" + value + ")";
+        };
+        for (const auto &[name, value] : ddr_config(d.io, d.prim, d.tff)) add_param(name, value);
+        if (!simple_clock)
+            for (const auto &pr : d.ports)
+                if (pr.first == "C" || pr.first == "CLK" || pr.first == "CLKB" || pr.first == "CLKDIV" ||
+                    pr.first == "OCLK" || pr.first == "OCLKB") {
+                    const std::string raw = tw(d.tile, pr.second);
+                    if (!dsu.parent.count(raw)) continue;   // the routing never reaches the pin
+                    add_param("LVS_SRC_" + pr.first, "\"" + clock_source_of(raw) + "\"");
+                }
         for (const auto &pr : d.ports) {
             std::string raw = tw(d.tile, pr.second);
             // Outputs are driven by this instance and by nothing else, the same
@@ -2177,7 +2332,7 @@ endmodule
             first = false;
         }
         if (first) continue;   // the routing touches none of it
-        body << "  " << d.prim << " " << d.params << "\\" << d.iname << " (" << o.str() << ");\n";
+        body << "  " << d.prim << " " << (params.empty() ? std::string() : "#(" + params + ") ") << "\\" << d.iname << " (" << o.str() << ");\n";
     }
     if (!ddr_sites.empty())
         std::cerr << "  DDR registers cut at their boundary: " << ddr_sites.size() << "\n";
@@ -2232,17 +2387,187 @@ endmodule
     // nothing to do with the design.  Emitting the block with just that pin
     // makes it a cut point instead: a free variable the placement can pair
     // with the synthesis's own, which is what it honestly is.
+    //
+    // ...and with it the rest of what can be said about the block without modelling a frequency.  Its RST and PWRDWN
+    // are Boolean inputs and are compared at the boundary, as a cut primitive's are; its configuration -- the divide
+    // and phase of every counter, the input divider, the feedback multiplier, the duty cycles -- is read back out of
+    // the counter registers into the synthesis's own parameter names and compared row by row; and the BUFG its CLKIN1
+    // reaches is named (LVS_SRC_CLKIN1, under --routed-clock).  What comes OUT is still not traced: a CLKOUTn's
+    // frequency follows from these rows, and which BUFG it feeds is the "BUFG input source" check's.
+    //
+    // RST and PWRDWN carry an inverter each, and its tag reads backwards: ZINV_RST / ZINV_PWRDWN SET means the pin IS
+    // inverted (measured against Vivado; nextpnr's fasm.cc says the same).  nextpnr uses it for a constant 0, which
+    // reaches the pin as VCC through the inverter, exactly as an ODDR's D1 does.
     for (const auto &kv : dc.other_tiles) {
         auto ti = tiles.find(kv.first);
         if (ti == tiles.end() || ti->second.type.rfind("CMT_TOP", 0) != 0) continue;
+        load_type(ti->second.type);
+        std::string site;    // MMCME2_ADV or PLLE2_ADV, whichever the tile holds and the FASM sets
+        for (const auto &f : kv.second)
+            for (const char *s : {"MMCME2_ADV.", "PLLE2_ADV."})
+                if (f.rfind(s, 0) == 0) site = std::string(s, strlen(s) - 1);
+        // A field of the counter registers: NAME[hi:lo] = value, or single bits NAME[i] set.
+        const auto &vals = dc.other_values.count(kv.first) ? dc.other_values.at(kv.first) : std::map<std::string, std::string>{};
+        auto field = [&](const std::string &name) -> uint64_t {
+            const std::string pre = site + "." + name + "[";
+            uint64_t v = 0;
+            for (const auto &f : kv.second) {
+                if (f.rfind(pre, 0) != 0) continue;
+                const char *r = f.c_str() + pre.size();
+                int hi = atoi(r), lo = hi;
+                if (const char *colon = strchr(r, ':')) lo = atoi(colon + 1);
+                auto vv = vals.find(f);
+                uint64_t x = 1;
+                if (vv != vals.end()) {
+                    const std::string &t = vv->second;
+                    auto tick = t.find('\'');
+                    std::string digits = tick == std::string::npos ? t : t.substr(tick + 2);
+                    const int radix = tick == std::string::npos ? 10 : t[tick + 1] == 'b' ? 2 : t[tick + 1] == 'h' ? 16 : 10;
+                    x = strtoull(digits.c_str(), nullptr, radix);
+                }
+                v |= x << lo;
+            }
+            return v;
+        };
+        auto flag = [&](const std::string &name) {
+            return std::find(kv.second.begin(), kv.second.end(), site + "." + name) != kv.second.end();
+        };
         for (const auto &pins : site_pins[ti->second.type]) {
             auto lk = pins.find("LOCKED");
             if (lk == pins.end()) continue;
             std::string raw = tw(kv.first, lk->second);
             driven_raw.insert(raw);
-            body << "  MMCME2_ADV \\" << sanitise(kv.first + "_MMCME2_ADV") << " (.LOCKED("
-                 << emit_net(raw) << "));\n";
+            std::string ps;
+            auto add_param = [&](const std::string &n, const std::string &v) {
+                ps += (ps.empty() ? "" : ", ") + std::string(".") + n + "(" + v + ")";
+            };
+            std::ostringstream conns;
+            conns << ".LOCKED(" << emit_net(raw) << ")";
+            if (!site.empty() && flag("IN_USE")) {
+                const bool mmcm = site == "MMCME2_ADV";
+                add_param("LVS_CMT", "1'b1");   // these rows are the bitstream's, already in the comparison's spelling
+                auto fmt = [](double d) {
+                    char b[32];
+                    snprintf(b, sizeof(b), "\"%.4f\"", d);   // a string: the netlist reader takes no real literals
+                    return std::string(b);
+                };
+                const CmtCounter div = cmt_counter(field, "DIVCLK", false, "");
+                add_param("DIVCLK_DIVIDE", fmt(div.divide));
+                const CmtCounter fb = cmt_counter(field, "CLKFBOUT", mmcm, "CLKOUT6");
+                add_param("CLKFBOUT_MULT", fmt(fb.divide));
+                add_param("CLKFBOUT_PHASE", fmt(fb.phase));
+                for (int n = 0; n < (mmcm ? 7 : 6); n++) {
+                    const std::string c = "CLKOUT" + std::to_string(n);
+                    const CmtCounter k = cmt_counter(field, c, mmcm && n == 0, "CLKOUT5");
+                    // A counter whose output is not enabled drives nothing, whatever its divide says.
+                    add_param(c + "_DIVIDE", k.enabled ? fmt(k.divide) : "\"off\"");
+                    add_param(c + "_PHASE", k.enabled ? fmt(k.phase) : "\"off\"");
+                    add_param(c + "_DUTY_CYCLE", k.enabled ? fmt(k.duty) : "\"off\"");
+                }
+                add_param("IS_RST_INVERTED", flag("ZINV_RST") ? "1'b1" : "1'b0");
+                add_param("IS_PWRDWN_INVERTED", flag("ZINV_PWRDWN") ? "1'b1" : "1'b0");
+                for (const char *pin : {"RST", "PWRDWN"}) {
+                    auto w = pins.find(pin);
+                    if (w == pins.end()) continue;
+                    const std::string r = tw(kv.first, w->second);
+                    if (dsu.parent.count(r)) conns << ", ." << pin << "(" << emit_net(r) << ")";
+                }
+                if (!simple_clock) {
+                    auto w = pins.find("CLKIN1");
+                    if (w != pins.end() && dsu.parent.count(tw(kv.first, w->second)))
+                        add_param("LVS_SRC_CLKIN1", "\"" + clock_source_of(tw(kv.first, w->second)) + "\"");
+                }
+            }
+            body << "  " << (site.empty() ? std::string("MMCME2_ADV") : site) << " " << (ps.empty() ? "" : "#(" + ps + ") ") << "\\"
+                 << sanitise(kv.first + "_MMCME2_ADV") << " (" << conns.str() << ");\n";
             break;
+        }
+    }
+
+    // ---- the IDELAYCTRL ------------------------------------------------------
+    // No site bit says one is in use: what configures it is the routing, REFCLK from the clock tree and RST from the
+    // fabric.  It is emitted in every HCLK_IOI tile whose REFCLK is routed -- nextpnr, like Vivado, puts a copy in each
+    // bank that has a delay line, and each copy calibrates only its own bank -- with RST compared at its boundary
+    // against the synthesis's one IDELAYCTRL, and REFCLK's BUFG named.  RDY is cut.  Then every delay line in use is
+    // checked to have a copy in its own bank (the HCLK_IOI of its clock region, the nearest one in its column): a bank
+    // without one has uncalibrated taps, which no boundary comparison would notice.
+    std::map<std::pair<int, int>, std::string> idelayctrl_at;   // (x, y) of an HCLK_IOI with one -> its tile
+    for (const auto &kv : dc.other_tiles) {
+        auto ti = tiles.find(kv.first);
+        if (ti == tiles.end() || ti->second.type.rfind("HCLK_IOI", 0) != 0) continue;
+        load_type(ti->second.type);
+        bool refclk = false;
+        for (const auto &f : kv.second)
+            if (f.find("IDELAYCTRL_REFCLK.") != std::string::npos) refclk = true;
+        if (!refclk) continue;
+        for (const auto &pins : site_pins[ti->second.type]) {
+            auto rc = pins.find("REFCLK"), rs = pins.find("RST"), rd = pins.find("RDY");
+            if (rc == pins.end() || rd == pins.end() || rc->second.find("IDELAYCTRL") == std::string::npos) continue;
+            std::ostringstream conns;
+            const std::string rdy = tw(kv.first, rd->second);
+            driven_raw.insert(rdy);
+            conns << ".RDY(" << emit_net(rdy) << ")";
+            if (rs != pins.end() && dsu.parent.count(tw(kv.first, rs->second)))
+                conns << ", .RST(" << emit_net(tw(kv.first, rs->second)) << ")";
+            std::string ps;
+            if (!simple_clock) ps = "#(.LVS_SRC_REFCLK(\"" + clock_source_of(tw(kv.first, rc->second)) + "\")) ";
+            body << "  IDELAYCTRL " << ps << "\\" << sanitise(kv.first + "_IDELAYCTRL") << " (" << conns.str() << ");\n";
+            idelayctrl_at[{ti->second.x, ti->second.y}] = kv.first;
+            break;
+        }
+    }
+    {
+        std::map<int, std::vector<int>> hclk_rows;   // column -> the HCLK_IOI rows in it
+        for (const auto &t : tiles)
+            if (t.second.type.rfind("HCLK_IOI", 0) == 0) hclk_rows[t.second.x].push_back(t.second.y);
+        for (const auto &ikv : dc.iologic) {
+            const IoLogicConfig &io = ikv.second;
+            if (!io.is_delay || !io.feats.count("IN_USE")) continue;
+            auto ti = tiles.find(io.tile);
+            if (ti == tiles.end()) continue;
+            std::string covered = "-";
+            auto col = hclk_rows.find(ti->second.x);
+            if (col != hclk_rows.end()) {
+                int best = -1, bestd = 1 << 30;
+                for (int y : col->second)
+                    if (std::abs(y - ti->second.y) < bestd) { bestd = std::abs(y - ti->second.y); best = y; }
+                auto at = idelayctrl_at.find({ti->second.x, best});
+                if (at != idelayctrl_at.end()) covered = at->second;
+            }
+            body << "  // lvs-idelay " << io.tile << "/" << io.site << " " << covered << "\n";
+        }
+    }
+
+    // ---- the transceiver's reference-clock buffer ---------------------------
+    // IBUFDS_GTE2 in a GTX_COMMON tile: IN_USE turns it on, CLKCM_CFG / CLKRCV_TRST / CLKSWING_CFG configure the
+    // receiver, and CEB is a Boolean input -- tied low or the buffer is off, which is the fault a design once proved
+    // 36 obligations with.  Emitted with CEB and its configuration, for the comparison to hold against the synthesis's
+    // cell; O is a clock into the transceiver's dedicated reference-clock routing, not a fabric signal, and is left out.
+    for (const auto &kv : dc.other_tiles) {
+        auto ti = tiles.find(kv.first);
+        if (ti == tiles.end() || ti->second.type.rfind("GTX_COMMON", 0) != 0) continue;
+        load_type(ti->second.type);
+        auto has = [&](const std::string &f) { return std::find(kv.second.begin(), kv.second.end(), f) != kv.second.end(); };
+        for (int n = 0; n < 2; n++) {
+            const std::string s = "IBUFDS_GTE2_Y" + std::to_string(n);
+            if (!has(s + ".IN_USE")) continue;
+            std::string swing = "2'b00";
+            const auto &vals = dc.other_values.count(kv.first) ? dc.other_values.at(kv.first) : std::map<std::string, std::string>{};
+            for (const auto &f : kv.second)
+                if (f.rfind("GTXE2_COMMON.IBUFDS_GTE2.CLKSWING_CFG", 0) == 0) {
+                    auto v = vals.find(f);
+                    swing = v != vals.end() ? v->second : "2'b11";
+                }
+            std::ostringstream conns;
+            for (const auto &pins : site_pins[ti->second.type]) {
+                auto ceb = pins.find("CEB");
+                if (ceb == pins.end() || ceb->second.find("IBUFDS_GTE2_" + std::to_string(n) + "_") == std::string::npos) continue;
+                const std::string r = tw(kv.first, ceb->second);
+                if (dsu.parent.count(r)) conns << ".CEB(" << emit_net(r) << ")";
+            }
+            body << "  IBUFDS_GTE2 #(.CLKCM_CFG(\"" << (has(s + ".CLKCM_CFG") ? "TRUE" : "FALSE") << "\"), .CLKRCV_TRST(\""
+                 << (has(s + ".CLKRCV_TRST") ? "TRUE" : "FALSE") << "\"), .CLKSWING_CFG(" << swing << ")) \\"
+                 << sanitise(kv.first + "_" + s) << " (" << conns.str() << ");\n";
         }
     }
 

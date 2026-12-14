@@ -151,6 +151,7 @@ DesignConfig read_fasm(const std::string &path)
             io.is_output = parts[1][0] == 'O';
             io.is_delay = parts[1].rfind("IDELAY_Y", 0) == 0;
             std::string rest = feature.substr(tile.size() + parts[1].size() + 2);
+            io.feats.insert(rest);
             if (rest == "OQUSED") io.oq_used = true;
             else if (rest.rfind("OMUX.", 0) == 0) io.omux = rest.substr(5);
             else if (rest == "ZINV_D") io.d_inverted = false;
@@ -216,7 +217,21 @@ DesignConfig read_fasm(const std::string &path)
                      rest.rfind("IFF.ZSRVAL_Q", 0) == 0 ||
                      rest == "ZINIT_OQ" || rest == "ZINIT_TQ" ||
                      rest == "ZSRVAL_OQ" || rest == "ZSRVAL_TQ" ||
-                     rest == "IFF.ZINV_C" || rest == "ZINV_CLK") {}
+                     rest == "IFF.ZINV_C" || rest == "ZINV_CLK" ||
+                     // ...and the rest of the register's configuration, which the extraction reads back from `feats`
+                     // and the comparison holds against the synthesis's parameters: widths and modes, the second
+                     // clock's inverters, the cascade, the feedback capture, the tristate register's own SR enable.
+                     rest == "TDDR.SRUSED" || rest == "IS_CLKDIV_INVERTED" ||
+                     // DDR on T is the tristate register ODDR_TDDR.IN_USE already marks; the SDR rates are a single-rate
+                     // I/O register, which nothing here models, so those stay unhandled.
+                     rest == "OSERDES.DATA_RATE_TQ.DDR" ||
+                     rest == "OSERDES.TRISTATE_WIDTH.W4" || rest == "OSERDES.SERDES_MODE.SLAVE" ||
+                     rest == "IFF.INV_OCLK" || rest == "IFF.ZINV_OCLK" || rest == "ISERDES.OFB_USED" ||
+                     rest == "ISERDES.DYN_CLKDIV_INV_EN" || rest == "ISERDES.DYN_CLK_INV_EN" ||
+                     rest.rfind("ISERDES.MEMORY", 0) == 0 || rest.rfind("ISERDES.OVERSAMPLE.", 0) == 0) {}
+            // The registers' input mux: P0 takes the delayed input, P1 the pad's own D.
+            else if (rest == "IFFDELMUXE3.P0") io.iff_delayed = true;
+            else if (rest == "IFFDELMUXE3.P1") io.iff_delayed = false;
             // The counterpart of IDELMUXE3.P0 below: straight from the pad.
             else if (rest == "IDELMUXE3.P1") io.delayed_input = false;
             // The ILOGIC input mux: P0 takes the delayed input from the

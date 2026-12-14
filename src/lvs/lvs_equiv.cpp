@@ -1221,14 +1221,31 @@ static int run(int argc, char **argv)
     {
         std::map<std::string, std::string> gate_src;
         std::vector<std::pair<std::string, std::string>> pad_fabric;   // BUFGs fed from a pad through general routing
+        // Every delay line in use and the IDELAYCTRL of its bank, "-" for none: an uncalibrated bank.
+        int idelays = 0;
+        std::vector<std::string> uncalibrated;
         std::ifstream gf(gate_path);
         for (std::string line; std::getline(gf, line);) {
+            if (line.rfind("  // lvs-idelay ", 0) == 0) {
+                std::istringstream is(line.substr(16));
+                std::string where, ctrl;
+                is >> where >> ctrl;
+                idelays++;
+                if (ctrl == "-") uncalibrated.push_back(where);
+                continue;
+            }
             if (line.rfind("// lvs-bufg-src ", 0) != 0) continue;
             std::istringstream is(line.substr(16));
             std::string site, tile, pin, route;
             is >> site >> tile >> pin >> route;
             gate_src[site] = tile + " " + pin;
             if (route == "fabric" && (tile.rfind("LIOB", 0) == 0 || tile.rfind("RIOB", 0) == 0)) pad_fabric.emplace_back(site, tile);
+        }
+        if (idelays) {
+            differ += int(uncalibrated.size());
+            for (size_t i = 0; i < uncalibrated.size() && i < 40; i++)
+                std::cout << "  DIFFER  " << uncalibrated[i] << ": a delay line in use with no IDELAYCTRL in its bank\n";
+            std::cout << "delay lines: " << idelays << " in use, " << uncalibrated.size() << " in a bank without an IDELAYCTRL\n";
         }
         if (!gate_src.empty() && !bufg_src.empty()) {
             int rows = 0, bdiff = 0;
@@ -1285,7 +1302,10 @@ static int run(int argc, char **argv)
         // hard-block check below uses), so pair through that.
         std::map<std::string, const Cones::MemPort *> gold_by_where;
         for (const auto &m : gp)
-            if (m.dsp) gold_by_where[m.where] = &m;
+            if (m.dsp || m.by_site || m.kind == "idelayctrl") gold_by_where[m.where] = &m;
+        // The clocks of the cut primitives (DDR registers, SERDES, clock managers, IDELAYCTRL): the BUFG each clock pin
+        // reaches, held against the synthesis's BUFG through the placement (the same site map the register clock source uses).
+        int ck_rows = 0, ck_diff = 0, ck_untraced = 0, ck_not_bufg = 0;
         // Pair by the symbol a memory's first read produces: the placement
         // already renamed the gate's to the gold's, so equal symbols are the
         // paired memories, whatever either side calls anything else.
@@ -1492,7 +1512,22 @@ static int run(int argc, char **argv)
                 {"RAM_MODE", "tdp"}, {"WRITE_MODE_A", "writefirst"}, {"WRITE_MODE_B", "writefirst"},
                 {"RAM_EXTENSION_A", "none"}, {"RAM_EXTENSION_B", "none"}, {"EN_ECC_READ", "false"}, {"EN_ECC_WRITE", "false"},
                 {"RDADDR_COLLISION_HWCONFIG", "delayedwrite"}, {"RSTREG_PRIORITY_A", "rstreg"}, {"RSTREG_PRIORITY_B", "rstreg"}};
-            const auto &dflt = G.dsp ? kDspDefault : kRamDefault;
+            static const std::map<std::string, std::string> kNoDefault;
+            const auto &dflt = G.dsp ? kDspDefault : G.kind.empty() ? kRamDefault : kNoDefault;
+            for (const auto &[pin, gsrc] : G.clocks) {
+                if (gsrc.empty()) { ck_not_bufg++; continue; }
+                auto tc = t.clocks.find(pin);
+                if (tc == t.clocks.end() || gate_is_json) { ck_untraced++; continue; }
+                auto site = bufg_site.find(gsrc);
+                const std::string want = site == bufg_site.end() ? gsrc : site->second;
+                ck_rows++;
+                if (tc->second == want) continue;
+                ck_diff++;
+                differ++;
+                if (ck_diff <= 40)
+                    std::cout << "  DIFFER  " << t.where << " " << pin << " clock source: gold " << gsrc << " (" << want << "), gate "
+                              << (tc->second.empty() ? std::string("no BUFG") : tc->second) << "\n";
+            }
             auto value_of = [&](const std::map<std::string, std::string> &m, const std::string &row) {
                 auto it = m.find(row);
                 if (it != m.end()) return it->second;
@@ -1539,7 +1574,7 @@ static int run(int argc, char **argv)
                 // width marker, at whatever the memory's width makes it, and that is not a claim about the design either.
                 if (gv == "0" && (r.rfind("READ_WIDTH_", 0) == 0 || r.rfind("WRITE_WIDTH_", 0) == 0)) continue;
                 // A clock's polarity is only meaningful for a port the synthesis uses; the tag of an unused port is whatever the placer left.
-                if (!G.dsp && (r == "IS_CLKARDCLK_INVERTED" || r == "IS_CLKBWRCLK_INVERTED")) {
+                if (!G.dsp && G.kind.empty() && (r == "IS_CLKARDCLK_INVERTED" || r == "IS_CLKBWRCLK_INVERTED")) {
                     const char ab = r == "IS_CLKARDCLK_INVERTED" ? 'A' : 'B';
                     if (value_of(G.contents, std::string("READ_WIDTH_") + ab) == "0" &&
                         value_of(G.contents, std::string("WRITE_WIDTH_") + ab) == "0")
@@ -1553,11 +1588,26 @@ static int run(int argc, char **argv)
                               << ", gate " << tv << "\n";
             }
         };
+        // The IDELAYCTRL copies: the extraction has one per bank that uses a delay, the synthesis one in all.  Each
+        // copy is held against it (by the placement's site when the synthesis has several).
+        std::vector<const Cones::MemPort *> gold_idelayctrl;
+        for (const auto &m : gp)
+            if (m.kind == "idelayctrl") gold_idelayctrl.push_back(&m);
         for (const auto &t : tp) {
-            if (t.dsp) {
+            if (t.kind == "idelayctrl") {
+                const Cones::MemPort *gptr = gold_idelayctrl.size() == 1 ? gold_idelayctrl[0] : nullptr;
+                for (const auto &[cell, hb] : hard_blocks)
+                    if (hb.gate_name == t.where) {
+                        auto it = gold_by_where.find(cell);
+                        if (it != gold_by_where.end()) gptr = it->second;
+                    }
+                if (gptr) compare_pair(t, *gptr, {});
+                continue;
+            }
+            if (t.dsp || t.by_site) {
                 const Cones::MemPort *gptr = nullptr;
                 auto dp = dsp_pairs.find(t.where);
-                if (dp != dsp_pairs.end()) {
+                if (t.dsp && dp != dsp_pairs.end()) {
                     auto it = gold_by_where.find(dp->second);
                     if (it != gold_by_where.end()) gptr = it->second;
                 }
@@ -1600,6 +1650,9 @@ static int run(int argc, char **argv)
                 unknown += unpaired;
             }
         }
+        if (ck_rows || ck_untraced || ck_not_bufg)
+            std::cout << "cut primitive clock source: " << ck_rows << " compared, " << ck_diff << " differ (" << ck_untraced
+                      << " not traced in the extraction, " << ck_not_bufg << " not driven by a BUFG in the synthesis)\n";
         if (dsp_paired)
             std::cout << "not observable in the bitstream, so not compared: USE_PATTERN_DETECT (" << patdet_set << " of " << dsp_paired
                       << " DSPs set it to PATDET)\n";

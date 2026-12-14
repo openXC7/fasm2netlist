@@ -7,6 +7,7 @@
 #include "gtpins.hpp"
 
 #include <cstdlib>
+#include <cmath>
 #include <stdexcept>
 #include <algorithm>
 
@@ -42,11 +43,10 @@ const std::set<std::string> WIDE_MUX = {"MUXF7", "MUXF8", "MUXF9"};
 // netlist can compute it and the only sound thing is to give both sides the
 // SAME free variable -- paired by the placement, exactly as a memory read is.
 //
-// What this does not check is the MMCM's configuration.  Nothing here could:
-// the divisors decide what frequency comes out, and a frequency is not a
-// Boolean fact.  The clock tree those outputs feed is assumed rather than
-// reconstructed for the same reason (see the note on clock pins below), and
-// this is the same assumption reaching one signal further.
+// The MMCM's configuration is not part of the proof -- a frequency is not a
+// Boolean fact -- but it is compared beside it, as a cut primitive's is: the
+// divides, phases and duty cycles decoded from the counter registers, row by
+// row against the synthesis's parameters (collect_mem_ports, "cmt").
 //
 // The DDR registers in the I/O logic are here for a different reason.  Both
 // sides CAN compute them, but not in a way a combinational miter can compare:
@@ -72,6 +72,8 @@ const std::map<std::string, std::set<std::string>> OPAQUE_OUT = {
     {"PLLE2_BASE", {"LOCKED"}},
     {"IDDR", {"Q1", "Q2"}},
     {"ODDR", {"Q"}},
+    // Whether the delay lines have calibrated: an analogue fact, like LOCKED.
+    {"IDELAYCTRL", {"RDY"}},
     // A shift register's output is a function of what was shifted in over the last N clocks, which no cone of this cycle
     // states; it is cut as a distributed RAM's read is, and the extraction's SRL column reads the same symbol.
     {"SRL16E", {"Q"}},
@@ -83,8 +85,9 @@ const std::map<std::string, std::set<std::string>> OPAQUE_OUT = {
     // captured Q1..Q8) become the obligations.  The synthesis carries the same
     // OSERDESE2/ISERDESE2 primitive with the same port names -- with no
     // SHIFTIN/SHIFTOUT cascade in any design seen here, each is a single cell
-    // with a matching boundary -- so the two cuts cancel.  What is NOT checked
-    // is the clock, the phase, or the bitslip, the same gap every cut carries.
+    // with a matching boundary -- so the two cuts cancel.  Their configuration
+    // and the BUFG on each clock pin are compared beside the proof; what the
+    // bitslip does over time is not.
     {"OSERDESE2", {"OQ", "TQ", "OFB", "TFB", "SHIFTOUT1", "SHIFTOUT2"}},
     {"ISERDESE2", {"O", "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8", "OFB",
                    "SHIFTOUT1", "SHIFTOUT2"}},
@@ -574,6 +577,42 @@ static std::map<std::string, std::string> cut_config(const Instance &inst)
     return out;
 }
 
+// A parameter read the same way from either side: the synthesis writes 1'h1, 32'd8, "TRUE" or "12.0", the extraction
+// 1'b1, 8, "TRUE" or 12.0000.  Each helper gives a canonical spelling, falling back to the library's default when the
+// instance leaves the parameter out.
+static std::string ddr_bool(const Instance &i, const std::string &n, bool dflt)
+{
+    if (!i.param(n)) return dflt ? "1" : "0";
+    std::string s = param_str(i, n, "");
+    for (auto &c : s) c = char(std::toupper(c));
+    if (s == "TRUE") return "1";
+    if (s == "FALSE") return "0";
+    return parse_init(s) ? "1" : "0";
+}
+static std::string ddr_upper(const Instance &i, const std::string &n, const std::string &dflt)
+{
+    std::string s = param_str(i, n, dflt);
+    for (auto &c : s) c = char(std::toupper(c));
+    return s;
+}
+static double ddr_real(const Instance &i, const std::string &n, double dflt)
+{
+    if (!i.param(n)) return dflt;
+    const std::string s = param_str(i, n, "");
+    if (s.find('\'') != std::string::npos) return double(parse_init(s));
+    return std::strtod(s.c_str(), nullptr);
+}
+static std::string ddr_int(const Instance &i, const std::string &n, int dflt)
+{
+    return std::to_string(int(ddr_real(i, n, dflt) + 0.5));
+}
+static std::string fixed4(double d)
+{
+    char b[32];
+    snprintf(b, sizeof(b), "%.4f", d);
+    return b;
+}
+
 void Cones::collect_mem_ports()
 {
     // A bus pin's bits, or -- where the primitive declares one pin per bit, as
@@ -597,6 +636,35 @@ void Cones::collect_mem_ports()
         g.what = what;
         g.bits = std::move(bits);
         return g;
+    };
+
+    // The BUFG a clock pin is driven by, for MemPort::clocks.  The extraction names it in LVS_SRC_<pin> (absent when
+    // it did not trace the clock tree); the synthesis by the BUFG cell driving the pin's net, through at most one LUT1
+    // -- an ISERDESE2's CLKB is the inverted CLK, and the site takes it from the same buffer with an inverter of its
+    // own -- and "" when no BUFG drives it.  A pin the synthesis leaves unconnected or tied is no clock at all.
+    auto note_clock = [&](MemPort &mp, const Instance &inst, const std::string &pin) {
+        if (!synthesis_side_) {
+            if (inst.param("LVS_SRC_" + pin)) mp.clocks[pin] = param_str(inst, "LVS_SRC_" + pin, "");
+            return;
+        }
+        const Pin *p = inst.find_pin(pin);
+        if (!p || p->conn.kind == Expr::Kind::Const || p->conn.kind == Expr::Kind::Unconnected) return;
+        std::string n = net_of_bit(p->conn, 0);
+        if (n.empty() || const_net_.count(resolve(n))) return;
+        std::string src;
+        for (int hop = 0; hop < 2; hop++) {
+            auto d = driver_.find(n);
+            if (d == driver_.end()) d = driver_.find(resolve(n));
+            if (d == driver_.end() || !d->second.inst) break;
+            const Instance *di = d->second.inst;
+            if (di->type.rfind("BUFG", 0) == 0) { src = di->name; break; }
+            if (di->type != "LUT1") break;
+            const Pin *i0 = di->find_pin("I0");
+            if (!i0) break;
+            n = net_of_bit(i0->conn, 0);
+            if (n.empty()) break;
+        }
+        mp.clocks[pin] = src;
     };
 
     std::set<std::string> read_nets;   // nets something reads, for the RAM ports below
@@ -784,8 +852,8 @@ void Cones::collect_mem_ports()
         // were never compared, so an ODDR fed the wrong net, or a SERDES with two data bits swapped, passed.  They are cut at
         // their boundary as a block RAM is: the outputs pair through the placement (regmap's DDR correspondence), and every
         // input but a clock is an obligation, taken as the site sees it -- after IS_<pin>_INVERTED, which the synthesis
-        // writes as a parameter and the extraction as the same parameter from the site's inverter bits.  What is NOT
-        // compared is still the configuration (edge mode, INIT, SRVAL, SRTYPE), the clocks, and the phase.
+        // writes as a parameter and the extraction as the same parameter from the site's inverter bits.  The configuration
+        // (edge mode, INIT, SRVAL, SRTYPE, widths, modes) and the BUFG on each clock pin are compared as rows below.
         if (inst.type == "ODDR" || inst.type == "IDDR" || inst.type == "OSERDESE2" || inst.type == "ISERDESE2") {
             MemPort mp;
             mp.where = inst.name;
@@ -859,6 +927,181 @@ void Cones::collect_mem_ports()
                 outs = {"O", "Q1", "Q2", "Q3", "Q4", "Q5", "Q6", "Q7", "Q8"};
             }
             for (const char *o : outs) mp.out_sym.push_back(mem_cut_name(inst.name, o, 0));
+            mp.kind = "ddr";
+            // The configuration the cut hides, both sides spelled as the synthesis spells it (the extraction's from
+            // the site's bits, tileverilog.cpp ddr_config) with the library's defaults where a parameter is left out.
+            // A row the synthesis cannot have an opinion on -- a tristate setting with TQ unused, the SR action of a
+            // register with no set or reset -- is "x", which the comparison skips.
+            auto &c = mp.contents;
+            auto pin_used = [&](const char *pin) {
+                const Pin *p = inst.find_pin(pin);
+                if (!p || bit_is_dontcare(p->conn, 0)) return false;
+                return eval_bit(p->conn, 0, 0) != LIT_FALSE;
+            };
+            // Which of set and reset the one SR pin does.  The extraction says it in LVS_SR.
+            auto sr_action = [&](const char *r_pin, const char *s_pin) -> std::string {
+                if (inst.param("LVS_SR")) return ddr_upper(inst, "LVS_SR", "RESET");
+                const bool r = pin_used(r_pin), st = s_pin && pin_used(s_pin);
+                return r && st ? "BOTH" : r ? "RESET" : st ? "SET" : "x";
+            };
+            if (inst.type == "ODDR" || inst.type == "IDDR") {
+                c["IS_C_INVERTED"] = ddr_bool(inst, "IS_C_INVERTED", false);
+                c["DDR_CLK_EDGE"] = ddr_upper(inst, "DDR_CLK_EDGE", "OPPOSITE_EDGE");
+                c["SRTYPE"] = ddr_upper(inst, "SRTYPE", "SYNC");
+                c["SR_ACTION"] = sr_action("R", "S");
+                if (inst.type == "ODDR") {
+                    c["INIT"] = ddr_bool(inst, "INIT", false);
+                } else {
+                    c["INIT_Q1"] = ddr_bool(inst, "INIT_Q1", false);
+                    c["INIT_Q2"] = ddr_bool(inst, "INIT_Q2", false);
+                }
+                note_clock(mp, inst, "C");
+            } else if (inst.type == "OSERDESE2") {
+                const Pin *tq = inst.find_pin("TQ");
+                const bool tq_unused = synthesis_side_ && (!tq || bit_is_dontcare(tq->conn, 0));
+                c["DATA_RATE_OQ"] = ddr_upper(inst, "DATA_RATE_OQ", "DDR");
+                c["DATA_WIDTH"] = ddr_int(inst, "DATA_WIDTH", 4);
+                c["INIT_OQ"] = ddr_bool(inst, "INIT_OQ", false);
+                c["SRVAL_OQ"] = ddr_bool(inst, "SRVAL_OQ", false);
+                c["SERDES_MODE"] = ddr_upper(inst, "SERDES_MODE", "MASTER");
+                c["IS_CLK_INVERTED"] = ddr_bool(inst, "IS_CLK_INVERTED", false);
+                c["IS_CLKDIV_INVERTED"] = ddr_bool(inst, "IS_CLKDIV_INVERTED", false);
+                const std::string tq_rate = ddr_upper(inst, "DATA_RATE_TQ", "DDR");
+                c["DATA_RATE_TQ"] = tq_unused ? "x" : tq_rate;
+                c["INIT_TQ"] = tq_unused ? "x" : ddr_bool(inst, "INIT_TQ", false);
+                c["SRVAL_TQ"] = tq_unused ? "x" : ddr_bool(inst, "SRVAL_TQ", false);
+                // the tristate width only means something when T is registered
+                c["TRISTATE_WIDTH"] = tq_unused || (synthesis_side_ && tq_rate == "BUF") ? "x" : ddr_int(inst, "TRISTATE_WIDTH", 4);
+                note_clock(mp, inst, "CLK");
+                note_clock(mp, inst, "CLKDIV");
+            } else {
+                c["INTERFACE_TYPE"] = ddr_upper(inst, "INTERFACE_TYPE", "MEMORY");
+                c["DATA_RATE"] = ddr_upper(inst, "DATA_RATE", "DDR");
+                c["DATA_WIDTH"] = ddr_int(inst, "DATA_WIDTH", 4);
+                c["SERDES_MODE"] = ddr_upper(inst, "SERDES_MODE", "MASTER");
+                c["NUM_CE"] = ddr_int(inst, "NUM_CE", 2);
+                for (int i = 1; i <= 4; i++) {
+                    c["INIT_Q" + std::to_string(i)] = ddr_bool(inst, "INIT_Q" + std::to_string(i), false);
+                    c["SRVAL_Q" + std::to_string(i)] = ddr_bool(inst, "SRVAL_Q" + std::to_string(i), false);
+                }
+                c["IS_CLK_INVERTED"] = ddr_bool(inst, "IS_CLK_INVERTED", false);
+                c["OFB_USED"] = ddr_bool(inst, "OFB_USED", false);
+                c["DYN_CLK_INV_EN"] = ddr_bool(inst, "DYN_CLK_INV_EN", false);
+                c["DYN_CLKDIV_INV_EN"] = ddr_bool(inst, "DYN_CLKDIV_INV_EN", false);
+                // OCLK only clocks the MEMORY modes; its inverter is nobody's business when nothing drives it.
+                const Pin *oclk = inst.find_pin("OCLK");
+                const bool oclk_unused = synthesis_side_ && (!oclk || bit_is_dontcare(oclk->conn, 0) || oclk->conn.kind == Expr::Kind::Const);
+                c["IS_OCLK_INVERTED"] = oclk_unused ? "x" : ddr_bool(inst, "IS_OCLK_INVERTED", false);
+                // IOBDELAY is two muxes: whether the registers take the delayed input, and whether O does.  The second
+                // only matters when the synthesis reads O.
+                const std::string iob = ddr_upper(inst, "IOBDELAY", "NONE");
+                c["IOBDELAY_REGISTERS"] = (iob == "IFD" || iob == "BOTH") ? "DELAYED" : "DIRECT";
+                const Pin *o = inst.find_pin("O");
+                const bool o_unused = synthesis_side_ && (!o || bit_is_dontcare(o->conn, 0));
+                c["IOBDELAY_O"] = o_unused ? "x" : (iob == "IBUF" || iob == "BOTH") ? "DELAYED" : "DIRECT";
+                for (const char *ck : {"CLK", "CLKB", "CLKDIV", "OCLK"}) note_clock(mp, inst, ck);
+            }
+            mem_ports_.push_back(std::move(mp));
+            continue;
+        }
+
+        // A clock manager, cut at its boundary like any other primitive whose insides are not Boolean: RST and PWRDWN
+        // compared (after their inverters), LOCKED cut, the BUFG on CLKIN1 named.  Its configuration is compared as
+        // rows of numbers: the input divider, the feedback multiplier, and each used output's divide, phase and duty
+        // cycle.  The hardware counts in VCO cycles and eighths of one, so the synthesis's phase and duty cycle are
+        // rounded to the step the counter can make before they are compared -- the same rounding the placer had to do.
+        if (inst.type == "MMCME2_ADV" || inst.type == "MMCME2_BASE" || inst.type == "PLLE2_ADV" || inst.type == "PLLE2_BASE") {
+            MemPort mp;
+            mp.where = inst.name;
+            mp.kind = "cmt";
+            mp.by_site = true;
+            const bool mmcm = inst.type.rfind("MMCM", 0) == 0;
+            for (const char *pin : {"RST", "PWRDWN"}) {
+                const Pin *p = inst.find_pin(pin);
+                MemPort::Group g;
+                g.what = pin;
+                const Lit v = p ? eval_bit(p->conn, 0, 0) : LIT_FALSE;
+                g.bits.push_back(ddr_bool(inst, std::string("IS_") + pin + "_INVERTED", false) == "1" ? negate(v) : v);
+                g.dontcare.push_back((p && bit_is_dontcare(p->conn, 0)) || (!p && synthesis_side_));
+                mp.boundary.push_back(std::move(g));
+            }
+            mp.out_sym.push_back(mem_cut_name(inst.name, "LOCKED", 0));
+            auto &c = mp.contents;
+            auto connected = [&](const std::string &pin) {
+                const Pin *p = inst.find_pin(pin);
+                return p && !bit_is_dontcare(p->conn, 0) && p->conn.kind != Expr::Kind::Const;
+            };
+            if (!inst.param("LVS_CMT")) {
+                const double div = ddr_real(inst, "DIVCLK_DIVIDE", 1);
+                c["DIVCLK_DIVIDE"] = fixed4(div);
+                const double mult = ddr_real(inst, mmcm ? "CLKFBOUT_MULT_F" : "CLKFBOUT_MULT", 5);
+                c["CLKFBOUT_MULT"] = fixed4(mult);
+                auto phase_q = [](double p, double d) {
+                    const double step = 360.0 / (8.0 * d);
+                    double q = std::round(p / step) * step;
+                    if (q >= 360.0 - 1e-9) q -= 360.0;
+                    return fixed4(q);
+                };
+                c["CLKFBOUT_PHASE"] = phase_q(ddr_real(inst, "CLKFBOUT_PHASE", 0), mult);
+                for (int n = 0; n < (mmcm ? 7 : 6); n++) {
+                    const std::string k = "CLKOUT" + std::to_string(n);
+                    if (!connected(k) && !connected(k + "B")) {
+                        c[k + "_DIVIDE"] = c[k + "_PHASE"] = c[k + "_DUTY_CYCLE"] = "x";
+                        continue;
+                    }
+                    const double d = ddr_real(inst, mmcm && n == 0 ? "CLKOUT0_DIVIDE_F" : k + "_DIVIDE", 1);
+                    c[k + "_DIVIDE"] = fixed4(d);
+                    c[k + "_PHASE"] = phase_q(ddr_real(inst, k + "_PHASE", 0), d);
+                    const bool whole = std::fabs(d - std::round(d)) < 1e-9;
+                    const double duty = ddr_real(inst, k + "_DUTY_CYCLE", 0.5);
+                    c[k + "_DUTY_CYCLE"] = fixed4(whole && d > 1.5 ? std::round(duty * 2 * d) / (2 * d) : 0.5);
+                }
+            } else {
+                // The extraction wrote every row already in this spelling, or "off" for an output not enabled.
+                for (const auto &pr : inst.params)
+                    if (pr.name.rfind("CLK", 0) == 0 || pr.name == "DIVCLK_DIVIDE") {
+                        const std::string v = param_str(inst, pr.name, "");
+                        c[pr.name] = v == "off" ? v : fixed4(std::strtod(v.c_str(), nullptr));
+                    }
+            }
+            note_clock(mp, inst, "CLKIN1");
+            mem_ports_.push_back(std::move(mp));
+            continue;
+        }
+
+        // The delay lines' calibration block.  RST is compared; RDY is cut; REFCLK's BUFG is named.  The extraction
+        // has one in every bank that uses a delay, all of them copies of the synthesis's one.
+        if (inst.type == "IDELAYCTRL") {
+            MemPort mp;
+            mp.where = inst.name;
+            mp.kind = "idelayctrl";
+            const Pin *p = inst.find_pin("RST");
+            MemPort::Group g;
+            g.what = "RST";
+            g.bits.push_back(p ? eval_bit(p->conn, 0, 0) : LIT_FALSE);
+            g.dontcare.push_back((p && bit_is_dontcare(p->conn, 0)) || (!p && synthesis_side_));
+            mp.boundary.push_back(std::move(g));
+            mp.out_sym.push_back(mem_cut_name(inst.name, "RDY", 0));
+            note_clock(mp, inst, "REFCLK");
+            mem_ports_.push_back(std::move(mp));
+            continue;
+        }
+
+        // The transceiver's reference-clock buffer: CEB (low or the buffer is off) and the receiver's configuration.
+        if (inst.type == "IBUFDS_GTE2") {
+            MemPort mp;
+            mp.where = inst.name;
+            mp.kind = "ibufds_gte2";
+            mp.by_site = true;
+            const Pin *p = inst.find_pin("CEB");
+            MemPort::Group g;
+            g.what = "CEB";
+            g.bits.push_back(p ? eval_bit(p->conn, 0, 0) : LIT_FALSE);
+            g.dontcare.push_back((p && bit_is_dontcare(p->conn, 0)) || (!p && synthesis_side_));
+            mp.boundary.push_back(std::move(g));
+            mp.contents["CLKCM_CFG"] = ddr_bool(inst, "CLKCM_CFG", true);
+            mp.contents["CLKRCV_TRST"] = ddr_bool(inst, "CLKRCV_TRST", true);
+            mp.contents["CLKSWING_CFG"] = std::to_string(inst.param("CLKSWING_CFG") ? parse_init(param_str(inst, "CLKSWING_CFG", "")) : 3);
             mem_ports_.push_back(std::move(mp));
             continue;
         }

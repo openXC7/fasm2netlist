@@ -134,6 +134,13 @@ struct IoLogicConfig
     // D1/D2 on T1/T2, so those are its inverters too.
     std::set<std::string> d_inv;         // "D1".."D8" whose IS_Dn_INVERTED is set
     std::set<std::string> t_zinv;        // "T1".."T4" whose ZINV_Tn is set
+    // IFFDELMUXE3.P0: the site's REGISTERS (an IDDR, an ISERDESE2) take the delayed input, which is what IOBDELAY=IFD
+    // or BOTH asks for.  A different mux from IDELMUXE3, which steers the combinational O.
+    bool iff_delayed = false;
+    // Every feature the site sets, as written after the site name.  The register's configuration -- capture edge,
+    // initial and set/reset values, widths, modes, clock inverters -- is read back out of this by the extraction and
+    // carried onto the cut primitive as the synthesis's own parameters, so the two can be compared row by row.
+    std::set<std::string> feats;
 
     std::vector<std::string> unhandled;  // anything implying more than a wire
 

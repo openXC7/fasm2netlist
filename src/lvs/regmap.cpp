@@ -497,8 +497,28 @@ RegMap build_regmap(const std::string &placement_path, const std::string &gold_j
                         if (halves[i].second == hb.site) fasm_site = "RAMB18_Y" + std::to_string(i);
                 }
                 if (!fasm_site.empty()) hb.gate_name = sanitise(tile + "_" + fasm_site);
-            } else if (bel == "MMCME2_ADV" || bel == "PLLE2_ADV") {
+            } else if (bel == "MMCME2_ADV" || bel == "PLLE2_ADV" || bel == "MMCME2_BASE" || bel == "PLLE2_BASE") {
+                // The BASE primitives sit in the same ADV site, and the extraction names the block by its tile either way.
                 hb.gate_name = sanitise(tile + "_MMCME2_ADV");
+            } else if (bel == "IDELAYCTRL") {
+                // One per HCLK_IOI tile, named by the tile.  The copies nextpnr makes in the other banks pair with the
+                // same synthesis cell in the comparison; this names the one the placement put the cell itself at.
+                hb.gate_name = sanitise(tile + "_IDELAYCTRL");
+            } else if (bel == "IBUFDS_GTE2") {
+                // The placement names the site as the device does, IBUFDS_GTE2_X1Y0; the FASM by its position in the
+                // GTX_COMMON tile, IBUFDS_GTE2_Y0 -- the tile's two sites in Y order, as the DSPs' are indexed below.
+                const json::Value &tv = grid.get(tile);
+                if (!tv.isNull()) {
+                    std::vector<std::pair<int, std::string>> at;
+                    for (const auto &sv : tv.get("sites").members()) {
+                        if (sv.first.rfind("IBUFDS_GTE2_", 0) != 0) continue;
+                        auto y = sv.first.rfind('Y');
+                        if (y != std::string::npos) at.push_back({atoi(sv.first.c_str() + y + 1), sv.first});
+                    }
+                    std::sort(at.begin(), at.end());
+                    for (size_t i = 0; i < at.size(); i++)
+                        if (at[i].second == hb.site) hb.gate_name = sanitise(tile + "_IBUFDS_GTE2_Y" + std::to_string(i));
+                }
             } else if (bel == "DSP48E1") {
                 // The placement names the site as the device does, DSP48_X2Y56;
                 // the FASM and the tile model name it by its position within

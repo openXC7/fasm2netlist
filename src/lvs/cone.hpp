@@ -54,6 +54,17 @@ class Cones
         // memory, and nothing else in this checker would notice.
         std::map<std::string, std::string> contents;
         bool dsp = false;     // a DSP48E1 (else a block RAM): which defaults apply to a parameter the synthesis leaves out
+        // Any other cut primitive says what it is: "ddr" (ODDR, IDDR, OSERDESE2, ISERDESE2), "cmt" (an MMCM or PLL),
+        // "idelayctrl", "ibufds_gte2".  Their configuration rows are complete on both sides -- every row written, the
+        // library's default where the synthesis leaves one out -- so no default table applies.  "" is a block RAM.
+        std::string kind;
+        // Pinned by the placement's site rather than by a read symbol: a DSP, a clock manager, a reference-clock
+        // buffer.  Paired through the hard-block census.
+        bool by_site = false;
+        // The BUFG each clock pin is driven by: the synthesis's BUFG cell, or "" when none drives it (a pad, a clock
+        // manager straight in); the extraction's BUFGCTRL site, or "" when its clock reaches none.  A pin the
+        // extraction did not trace (no --routed-clock) is absent.
+        std::map<std::string, std::string> clocks;
         bool patdet_used = false;   // a DSP whose pattern-detector outputs (PATTERNDETECT, PATTERNBDETECT, OVERFLOW, UNDERFLOW) go somewhere
     };
     // Every memory port in this module, in a stable order.  Built on demand:

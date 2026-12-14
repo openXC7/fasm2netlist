@@ -28,6 +28,7 @@ Usage: test_sing_site.py --tileverilog <exe> --lvs-equiv <exe>
 import argparse
 import json
 import os
+import re
 import subprocess
 import sys
 import tempfile
@@ -140,9 +141,10 @@ def main():
         # Each SING site is instantiated under the half its FASM names, and
         # its output is the primitive's, not the bypass wire past it.
         for tile, half in ((TOP, 'OLOGIC_Y1'), (BOTTOM, 'OLOGIC_Y0')):
-            want = 'OSERDESE2 \\%s_%s (' % (tile, half)
-            if want not in text:
-                failures.append('fabric.v has no %s' % want.strip(' ('))
+            # the instance carries its configuration as parameters between the type and the name
+            want = re.compile(r'OSERDESE2 (#\(.*?\) )?\\%s_%s \(' % (tile, half))
+            if not want.search(text):
+                failures.append('fabric.v has no OSERDESE2 \\%s_%s' % (tile, half))
             bypass = 'assign %s_RIOI_OLOGIC0_OQ = %s_IOI_OLOGIC0_D1;' % (tile, tile)
             if bypass in text:
                 failures.append('fabric.v still bypasses %s: %s' % (tile, bypass))
