@@ -680,6 +680,7 @@ int main(int argc, char **argv)
     // different spelling from the rest of the netlist splits the net in two.
     struct DdrSite {
         std::string tile, site, prim, iname;             // IDDR or ODDR
+        std::string params;                              // "#(...) " when the site sets one, e.g. IS_D1_INVERTED
         std::vector<std::pair<std::string, std::string>> ports; // port, tile wire
     };
     std::vector<DdrSite> ddr_sites;
@@ -1033,6 +1034,7 @@ int main(int argc, char **argv)
                         ds.site = tag + "_Y" + idx;
                         ds.prim = in ? "IDDR" : "ODDR";
                         ds.iname = tkv.first + "_" + ds.site;
+                        if (!in && cfg->second.d1_inverted) ds.params = "#(.IS_D1_INVERTED(1'b1)) ";
                         for (auto pp = in ? iddr_ports : oddr_ports; (*pp)[0]; pp++) {
                             const char *port = (*pp)[0];
                             std::string sitepin = (*pp)[1];
@@ -1129,6 +1131,7 @@ int main(int argc, char **argv)
                         ds.site = tag + "_Y" + idx;
                         ds.prim = in ? "ISERDESE2" : "OSERDESE2";
                         ds.iname = tkv.first + "_" + ds.site;
+                        if (!in && cfg->second.d1_inverted) ds.params = "#(.IS_D1_INVERTED(1'b1)) ";
                         for (auto pp = in ? iser_ports : oser_ports; (*pp)[0]; pp++) {
                             const char *port = (*pp)[0];
                             std::string sitepin = (*pp)[1];
@@ -2156,7 +2159,7 @@ endmodule
             first = false;
         }
         if (first) continue;   // the routing touches none of it
-        body << "  " << d.prim << " \\" << d.iname << " (" << o.str() << ");\n";
+        body << "  " << d.prim << " " << d.params << "\\" << d.iname << " (" << o.str() << ");\n";
     }
     if (!ddr_sites.empty())
         std::cerr << "  DDR registers cut at their boundary: " << ddr_sites.size() << "\n";
@@ -2576,7 +2579,9 @@ endmodule
         std::set<std::string> want;
         for (const auto &kv : bufg_in) want.insert(kv.second);
         auto rank = [](const std::string &w) {
-            if (w.find("MMCM_CLK") != std::string::npos || w.find("PLL_CLK") != std::string::npos || w.find("OUTCLK") != std::string::npos) return 3;
+            // a PLL's outputs are spelled ..._PLLE2_CLKOUT0, an MMCM's ..._MMCM_CLKOUT0 (prjxray's CMT tile types)
+            if (w.find("MMCM_CLK") != std::string::npos || w.find("PLLE2_CLK") != std::string::npos || w.find("PLL_CLK") != std::string::npos ||
+                w.find("OUTCLK") != std::string::npos) return 3;
             if (w.find("CLBL") != std::string::npos) return 2;
             return 1;
         };
@@ -2595,6 +2600,7 @@ endmodule
             std::string pin;
             size_t m = d.second.find("MMCM_");
             if (m != std::string::npos) pin = d.second.substr(m + 5);
+            else if (d.second.find("PLLE2_") != std::string::npos) pin = d.second.substr(d.second.find("PLLE2_") + 6);
             else if (d.second.find("PLL_") != std::string::npos) pin = d.second.substr(d.second.find("PLL_") + 4);
             else if (d.second.find("RXOUTCLK") != std::string::npos) pin = "RXOUTCLK";
             else if (d.second.find("TXOUTCLK") != std::string::npos) pin = "TXOUTCLK";

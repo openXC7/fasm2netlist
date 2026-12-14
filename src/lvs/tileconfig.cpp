@@ -171,6 +171,11 @@ DesignConfig read_fasm(const std::string &path)
             // uses.  Extract only the data register and the two sides disagree
             // by one cell per bidirectional pad -- six of them on an SD bus.
             else if (rest == "ODDR_TDDR.IN_USE") io.tddr_in_use = true;
+            // D1 has an inverter in the site (prjxray's 036-iob18-ologic; set when inverted, unlike the ZINV_ tags).  nextpnr
+            // uses it for a constant: an ODDR whose D1 is 0 gets D1 tied high and inverted.  That changes WHAT the site
+            // registers, so it is carried onto the extracted cell as IS_D1_INVERTED, the synthesis's own spelling; on a
+            // plain pass-through it makes the site more than a wire (is_bypass).
+            else if (rest == "IS_D1_INVERTED") io.d1_inverted = true;
 
             // ---- DDR registers in the I/O site -----------------------------
             // These say the site holds a register rather than a wire.  Recorded
