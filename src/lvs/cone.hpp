@@ -103,6 +103,15 @@ class Cones
 
     // Next-state of the register driving `state_name`, as a literal.
     Lit next_state(const std::string &state_name);
+    // The pins a cut register has besides its data: its clock, as the function whose RISING edge captures (a falling-edge register's is
+    // the complement), and its asynchronous clear and preset, active high (constant 0 when it has none).  A register extracted from a
+    // bitstream has its clock as configuration and not as a net, so it has none of these: has_ctl_pins is false.
+    struct CtlPins
+    {
+        Lit clock, clear, preset;
+    };
+    bool has_ctl_pins(const std::string &state) const;
+    CtlPins ctl_pins(const std::string &state);
     // Value of an output port bit, e.g. ("led", 3).
     Lit output_bit(const std::string &port, int bit);
     // Any net, by name -- for comparing an internal node rather than a

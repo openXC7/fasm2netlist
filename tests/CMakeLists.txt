@@ -97,6 +97,16 @@ if(LVS_VERILOG_AVAILABLE AND Python3_Interpreter_FOUND)
             --lvs-equiv $<TARGET_FILE:lvs_equiv>
   )
 
+  # A register's enable, synchronous reset and inversions are logic on its
+  # data; its clock, clear and preset are compared as its data is (see
+  # tests/lvs/test_ff_pins.py).
+  add_test(
+    NAME lvs_ff_pins_test
+    COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/lvs/test_ff_pins.py
+            --lvs-equiv $<TARGET_FILE:lvs_equiv>
+  )
+  set_tests_properties(lvs_ff_pins_test PROPERTIES SKIP_RETURN_CODE 77)
+
   # IOB-site seeding vs XDC labelling: an input pad with no routing still
   # enters the graph, and an output-only pad keeps the name on the side the
   # design drives (see tests/lvs/test_iob_pad_direction.py).

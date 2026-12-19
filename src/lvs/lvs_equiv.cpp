@@ -1128,7 +1128,18 @@ static int run(int argc, char **argv)
 
     for (const auto &[g, t] : common) {
         if (!only.empty() && g.find(only) == std::string::npos) continue;
-        check(g == t ? g : (g + " = " + t), gold.next_state(g), gate.next_state(t));
+        auto pin = [&](const char *p) { return g == t ? g + "/" + p : g + "/" + p + " = " + t + "/" + p; };
+        check(pin("D"), gold.next_state(g), gate.next_state(t));
+        // A cut register's other pins are outputs of the logic as its data is.  Its D above is the value the next edge leaves in it,
+        // enable and synchronous reset included, since a synthesis may put those in either place; what clocks it and what resets it
+        // without a clock are not in that value.
+        if (gold.has_ctl_pins(g) && gate.has_ctl_pins(t)) {
+            const Cones::CtlPins gp = gold.ctl_pins(g), tp = gate.ctl_pins(t);
+            // tied to a constant it never ticks, whichever constant that is
+            if (!gold.clock_is_constant(g) || !gate.clock_is_constant(t)) check(pin("C"), gp.clock, tp.clock);
+            if (gp.clear != LIT_FALSE || tp.clear != LIT_FALSE) check(pin("CLR"), gp.clear, tp.clear);
+            if (gp.preset != LIT_FALSE || tp.preset != LIT_FALSE) check(pin("PRE"), gp.preset, tp.preset);
+        }
     }
     // Clock polarity of every matched register: configuration, like a RAM's width.  The proof itself has no edges, so the edge a register
     // captures on is held against the bitstream here.  (Which clock net drives it is a separate question -- clocks are assumed common.)
@@ -1137,6 +1148,7 @@ static int run(int argc, char **argv)
         for (const auto &[g, t] : common) {
             int gp = gold.clock_inverted(g), tp = gate.clock_inverted(t);
             if (gp < 0 || tp < 0) continue;
+            if (gold.has_ctl_pins(g) && gate.has_ctl_pins(t)) continue;   // compared as reg/C above
             // a clock tied to a constant never ticks, so its edge is nobody's
             // business: the placer may fold any inversion into the slice
             if (gold.clock_is_constant(g)) { never_clocked++; continue; }

@@ -1568,9 +1568,12 @@ Lit Cones::next_state(const std::string &state_name)
         return inverted_.count(shared_symbol(state_name)) ? negate(next) : next;
     }
 
+    // A pin as the register sees it: an inversion the cell has built in is logic in front of a plain one
     auto pin_lit = [&](const char *p, Lit dflt) {
         const Pin *q = ff.find_pin(p);
-        return q ? eval_expr(q->conn, 0) : dflt;
+        if (!q) return dflt;
+        const Lit l = eval_expr(q->conn, 0);
+        return param_str(ff, std::string("IS_") + p + "_INVERTED", "0").back() == '1' ? negate(l) : l;
     };
 
     Lit d = pin_lit("D", LIT_FALSE);
@@ -1597,6 +1600,32 @@ Lit Cones::next_state(const std::string &state_name)
         next = net_.mk_or(pre, next);
     }
     return inverted_.count(shared_symbol(state_name)) ? negate(next) : next;
+}
+
+bool Cones::has_ctl_pins(const std::string &state) const
+{
+    auto it = ff_by_state_.find(state);
+    return it != ff_by_state_.end() && !is_xcol(it->second->type) && it->second->find_pin("C");
+}
+
+Cones::CtlPins Cones::ctl_pins(const std::string &state)
+{
+    const Instance &ff = *ff_by_state_.at(state);
+    auto active = [&](const char *p) {
+        const Pin *q = ff.find_pin(p);
+        if (!q) return LIT_FALSE;
+        const Lit l = eval_expr(q->conn, 0);
+        const bool inv = param_str(ff, std::string("IS_") + p + "_INVERTED", "0").back() == '1';
+        return inv ? negate(l) : l;
+    };
+    CtlPins pins;
+    pins.clock = eval_expr(ff.find_pin("C")->conn, 0);
+    if (clock_inverted(state) == 1) pins.clock = negate(pins.clock);
+    pins.clear = active("CLR");
+    pins.preset = active("PRE");
+    // a register stored inverted is cleared where its counterpart is preset
+    if (inverted_.count(shared_symbol(state))) std::swap(pins.clear, pins.preset);
+    return pins;
 }
 
 int Cones::clock_inverted(const std::string &state) const
