@@ -92,6 +92,7 @@ Module build_module(const std::string &mname, const json::Value &mod)
     m.name = mname;
     std::map<int64_t, std::string> canon;       // bit -> its one name
     std::vector<std::pair<std::string, int64_t>> aliases;
+    std::vector<Assign> ties;                   // port bits that are constants
 
     // Ports first: a port's name is the bit's name, as in the Verilog, where
     // the port wire is the one the instances connect to.  A port's index
@@ -116,9 +117,14 @@ Module build_module(const std::string &mname, const json::Value &mod)
         if (bits.size() > 1) pd.range = Range{int(offset + int64_t(bits.size()) - 1), int(offset), false};
         m.ports.push_back(pd);
         for (size_t i = 0; i < bits.size(); i++) {
-            if (bits[i].type != json::Type::Int) continue;
             const int64_t idx = offset + (upto ? int64_t(bits.size()) - 1 - int64_t(i) : int64_t(i));
             const std::string nm = bits.size() == 1 && offset == 0 ? pv.first : pv.first + "[" + std::to_string(idx) + "]";
+            if (bits[i].type != json::Type::Int) {
+                // An output tied off.  Left out, it reads as an undriven net, free and of one name on both sides: 0 proves equal to 1
+                const std::string v = bits[i].asString();
+                if (v == "0" || v == "1") ties.push_back(Assign{id(nm), const_bit(v)});
+                continue;
+            }
             canon.emplace(bits[i].asInt(), nm);
         }
     }
@@ -161,6 +167,7 @@ Module build_module(const std::string &mname, const json::Value &mod)
         }
         m.instances.push_back(std::move(inst));
     }
+    m.assigns = std::move(ties);
     // Every bit a wire of its own, as splitnets leaves it
     for (const auto &kv : canon) {
         PortDecl w;
