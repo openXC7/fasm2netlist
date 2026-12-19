@@ -114,7 +114,7 @@ Module build_module(const std::string &mname, const json::Value &mod)
             if (!nn.get("offset").isNull()) offset = nn.get("offset").asInt();
             upto = !nn.get("upto").isNull() && nn.get("upto").asInt() != 0;
         }
-        if (bits.size() > 1) pd.range = Range{int(offset + int64_t(bits.size()) - 1), int(offset), false};
+        if (bits.size() > 1 || offset != 0) pd.range = Range{int(offset + int64_t(bits.size()) - 1), int(offset), false};
         m.ports.push_back(pd);
         for (size_t i = 0; i < bits.size(); i++) {
             const int64_t idx = offset + (upto ? int64_t(bits.size()) - 1 - int64_t(i) : int64_t(i));

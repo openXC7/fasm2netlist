@@ -214,6 +214,61 @@ int expr_width(const Expr &e)
     }
 }
 
+// Bit `bit` of a constant as written, of any width: parse_init stops at 64.
+// A digit that is x or z reads 0, as it does there.
+bool const_text_bit(const std::string &text, int bit)
+{
+    const auto tick = text.find('\'');
+    if (tick == std::string::npos) return bit < 64 && ((std::strtoull(text.c_str(), nullptr, 10) >> bit) & 1);   // a plain decimal
+    size_t at = tick + 1;
+    if (at < text.size() && (text[at] == 's' || text[at] == 'S')) at++;
+    const char base = at < text.size() ? char(::tolower(text[at])) : 'b';
+    std::string digits;
+    for (size_t i = at + 1; i < text.size(); i++)
+        if (text[i] != '_') digits.push_back(text[i]);
+    if (base == 'd') return bit < 64 && ((std::strtoull(digits.c_str(), nullptr, 10) >> bit) & 1);
+    const int per = base == 'h' ? 4 : base == 'o' ? 3 : 1;
+    if (size_t(bit / per) >= digits.size()) return false;
+    const char c = digits[digits.size() - 1 - size_t(bit / per)];
+    const int v = isdigit((unsigned char)c) ? c - '0' : base == 'h' && isxdigit((unsigned char)c) ? ::tolower(c) - 'a' + 10 : 0;
+    return (v >> (bit % per)) & 1;
+}
+
+// One bit of either side of an assign: a net, or (no name) a constant
+struct AssignBit
+{
+    std::string net;
+    bool value = false;
+};
+
+// The bits of an assign's side, least significant first.  A bus named whole
+// has the bits it is declared with.
+void assign_bits(const Expr &e, const std::map<std::string, Range> &ranges, std::vector<AssignBit> &out)
+{
+    auto span = [&](const Range &r) {
+        for (int i = 0; i < r.width(); i++) out.push_back({bit_name(e.name, r.lsb <= r.msb ? r.lsb + i : r.lsb - i), false});
+    };
+    switch (e.kind) {
+    case Expr::Kind::Id: {
+        auto r = ranges.find(e.name);
+        if (r == ranges.end() || r->second.scalar) out.push_back({e.name, false});
+        else span(r->second);
+        break;
+    }
+    case Expr::Kind::BitSel: out.push_back({bit_name(e.name, e.index), false}); break;
+    case Expr::Kind::PartSel: span(e.range); break;
+    case Expr::Kind::Const: {
+        const int w = e.const_text.find('\'') == std::string::npos ? 32 : expr_width(e);
+        for (int i = 0; i < w; i++) out.push_back({"", const_text_bit(e.const_text, i)});
+        break;
+    }
+    case Expr::Kind::Concat:
+        for (auto it = e.parts.rbegin(); it != e.parts.rend(); ++it) assign_bits(*it, ranges, out);
+        break;
+    case Expr::Kind::Unconnected: break;
+    }
+}
+
 // The net carrying bit `bit` of a connection, or "" if that bit is not a
 // plain net (a constant, say).  Used to record what an instance drives.
 std::string net_of_bit(const Expr &e, int bit)
@@ -331,32 +386,26 @@ Cones::Cones(const Module &m, BoolNet &net, const std::map<std::string, std::str
                 inputs_.insert(p.name);
             else
                 for (int i = 0; i < p.range.width(); i++)
-                    inputs_.insert(bit_name(p.name, i));
+                    inputs_.insert(bit_name(p.name, std::min(p.range.msb, p.range.lsb) + i));
         }
 
-    // `assign n = 1'b0;` is a tie-off, not a free net.  The extraction uses
-    // these for genuinely-unrouted inputs, and missing them turns each one
-    // into a free variable -- which makes any miter trivially satisfiable.
+    // `assign n = 1'b0;` is a tie-off and `assign a = b;` an alias, not logic, and neither leaves a free net.  Missing one turns a net
+    // into a free variable -- of one name on both sides, when it is a port, and then whatever drives it is proved equal.  So an assign
+    // is taken bit by bit, whatever the two sides are: buses, part selects, concatenations, constants of any width.
+    std::map<std::string, Range> ranges;
+    for (const auto &d : m.nets) ranges[d.name] = d.range;
+    for (const auto &d : m.ports)
+        if (!d.range.scalar || !ranges.count(d.name)) ranges[d.name] = d.range;
     for (const auto &a : m.assigns) {
-        if (a.rhs.kind != Expr::Kind::Const)
-            continue;
-        bool v = parse_init(a.rhs.const_text) & 1;
-        if (a.lhs.kind == Expr::Kind::Id)
-            const_net_[a.lhs.name] = v;
-        else if (a.lhs.kind == Expr::Kind::BitSel)
-            const_net_[bit_name(a.lhs.name, a.lhs.index)] = v;
+        std::vector<AssignBit> lhs, rhs;
+        assign_bits(a.lhs, ranges, lhs);
+        assign_bits(a.rhs, ranges, rhs);
+        for (size_t i = 0; i < lhs.size(); i++) {
+            if (i >= rhs.size()) const_net_[lhs[i].net] = false;   // a shorter value is extended with zeros
+            else if (rhs[i].net.empty()) const_net_[lhs[i].net] = rhs[i].value;
+            else alias_[lhs[i].net] = rhs[i].net;
+        }
     }
-
-    // `assign a = b;` is an alias, not logic
-    for (const auto &a : m.assigns)
-        if (a.lhs.kind == Expr::Kind::Id && a.rhs.kind == Expr::Kind::Id)
-            alias_[a.lhs.name] = a.rhs.name;
-        else if (a.lhs.kind == Expr::Kind::BitSel && a.rhs.kind == Expr::Kind::Id)
-            alias_[bit_name(a.lhs.name, a.lhs.index)] = a.rhs.name;
-        else if (a.lhs.kind == Expr::Kind::Id && a.rhs.kind == Expr::Kind::BitSel)
-            alias_[a.lhs.name] = bit_name(a.rhs.name, a.rhs.index);
-        else if (a.lhs.kind == Expr::Kind::BitSel && a.rhs.kind == Expr::Kind::BitSel)
-            alias_[bit_name(a.lhs.name, a.lhs.index)] = bit_name(a.rhs.name, a.rhs.index);
 
     for (const auto &inst : m.instances) {
         // A column of a deeper distributed RAM (xcol's DEPTH > 64): the
@@ -1685,7 +1734,7 @@ std::vector<std::pair<std::string, int>> Cones::output_bits() const
                 r.emplace_back(p.name, -1);
             else
                 for (int i = 0; i < p.range.width(); i++)
-                    r.emplace_back(p.name, i);
+                    r.emplace_back(p.name, std::min(p.range.msb, p.range.lsb) + i);   // its own numbering: [5:4] has no bit 0
         }
     return r;
 }
